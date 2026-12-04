@@ -342,6 +342,8 @@ def get_compile_command(
     if "request_max_lengths" in mpk.meta_tensors:
         assert mpk.mode == "offline", "request_max_lengths is supported in offline mode only"
         flags = flags + ["-DMPK_REQUEST_MAX_LENGTHS"]
+    if getattr(mpk, "kv_admission", False):
+        flags = flags + ["-DMPK_KV_ADMISSION"]
     if "kv_event_log" in mpk.meta_tensors:
         flags = flags + [
             f"-DMPK_KV_EVENT_LOG={mpk.meta_tensors['kv_event_log'].numel()}"]
@@ -445,6 +447,7 @@ class PersistentKernel:
         kv_groups: list = None,
         page_size: int = None,
         max_tokens_per_request: Optional[int] = None,
+        kv_admission: bool = False,
     ):
         self.__finalized__ = False
         self._is_compiled = False
@@ -478,6 +481,8 @@ class PersistentKernel:
         self.max_num_batched_requests = max_num_batched_requests
         self.max_num_batched_tokens = max_num_batched_tokens
         self.max_num_pages = max_num_pages
+        # A request starts only once the pool can hold it to its end.
+        self.kv_admission = kv_admission
         # kv_groups is the source of truth for block sizes; page_size is the
         # single-group shorthand and must agree when both are given.
         if kv_groups is None:
@@ -613,6 +618,13 @@ class PersistentKernel:
                 f"budget or raise the page size (fewer, larger pages).")
 
         demand = self.max_num_batched_requests * sum(per_group)
+        if self.kv_admission:
+            assert self.mode == "offline" and self.spec_decode_config is None, (
+                "kv_admission needs the offline scheduler without "
+                "speculative decoding")
+            # Requests wait for pages, so one whole sequence is enough.
+            demand = sum(-(-self.max_seq_length // g.block_size)
+                         for g in self.kv_groups)
         assert demand <= self.max_num_pages, (
             f"KV page pool too small: {self.max_num_batched_requests} "
             f"request(s) need {demand} pages at once (per group: {per_group}) "

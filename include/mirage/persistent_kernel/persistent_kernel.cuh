@@ -280,6 +280,24 @@ __device__ __forceinline__ int
 }
 
 #ifdef MODE_OFFLINE
+#ifdef MPK_KV_ADMISSION
+// Pages a request may hold before it ends: what admission reserves for it.
+__device__ __forceinline__ int
+    kv_pages_to_finish(RuntimeConfig const &config, int request_id) {
+  int len = config.max_seq_length;
+#ifdef MPK_REQUEST_MAX_LENGTHS
+  len = min(len, config.request_max_lengths[request_id]);
+#endif
+  len = max(len, config.prompt_length[request_id]);
+  int pages = 0;
+  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+    int bs = config.kv_group_block_sizes[g];
+    pages += (len + bs - 1) / bs;
+  }
+  return pages;
+}
+#endif
+
 // TODO: parallelize this processing
 __device__ __forceinline__ bool
     prepare_next_batch(RuntimeConfig const &config) {
@@ -382,6 +400,9 @@ __device__ __forceinline__ bool
 
   // Step 3: prepare next batch
   int num_reqs = 0, num_tokens = 0;
+#ifdef MPK_KV_ADMISSION
+  int reserved_pages = 0;
+#endif
   int num_pages_g[MPK_NUM_KV_GROUPS];
   for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
     num_pages_g[g] = 0;
@@ -389,6 +410,9 @@ __device__ __forceinline__ bool
   for (int i = 0; i < MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
     int16_t request_id = config.request_ids[i];
     if (request_id != -1) {
+#ifdef MPK_KV_ADMISSION
+      reserved_pages += kv_pages_to_finish(config, request_id);
+#endif
       if (num_reqs != i) {
         // An earlier slot's request finished, so this one moves down: every
         // per-request buffer is rewritten at `num_reqs` and still read at `i`.
@@ -475,6 +499,13 @@ __device__ __forceinline__ bool
     if (next_request_id >= config.total_num_requests) {
       break;
     }
+#ifdef MPK_KV_ADMISSION
+    // Wait until the pool can hold this request to its end.
+    reserved_pages += kv_pages_to_finish(config, next_request_id);
+    if (reserved_pages > MPK_MAX_NUM_PAGES) {
+      break;
+    }
+#endif
     config.request_ids[num_reqs] = next_request_id;
     config.qo_indptr_buffer[num_reqs] = num_tokens;
     // Prefill request

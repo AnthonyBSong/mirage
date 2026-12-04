@@ -159,16 +159,17 @@ if __name__ == "__main__":
     )
 
     parser.add_argument("--split-kv-cache", action="store_true", help="Use split-kv cache")
-    parser.add_argument("--mem-opt", nargs="?", const="pool,weights", default="",
+    parser.add_argument("--mem-opt", nargs="?", const="pool,weights,head", default="",
                         help="Save memory. All of, or a comma list of: pool (smallest "
                              "KV pool; overrides --page-size and --max-num-pages, and "
                              "--kv-budget may go below the worst case, requests then "
                              "wait for pages), weights (free weights the kernel only "
-                             "reads through a shuffled copy)")
+                             "reads through a shuffled copy), head (drop the unpadded "
+                             "lm_head; a tied embedding reads the padded table)")
     args = parser.parse_args()
     # MPK only.
     mem_opt = set(args.mem_opt.split(",")) - {""} if args.use_mirage else set()
-    if not mem_opt <= {"pool", "weights"}:
+    if not mem_opt <= {"pool", "weights", "head"}:
         parser.error(f"unknown --mem-opt choice in {args.mem_opt!r}")
     if args.do_sample and args.temperature <= 0.0:
         parser.error("--do-sample needs --temperature > 0 "
@@ -337,6 +338,13 @@ if __name__ == "__main__":
             0,
         )
         assert lm_head_weight.stride()[0] == hidden_size
+        embed_weight = model.model.embed_tokens.weight
+        if "head" in mem_opt:   # the padded table is the only copy the kernel reads
+            if embed_weight.data_ptr() == model.lm_head.weight.data_ptr():
+                embed_weight = lm_head_weight   # tied: its first rows are the embedding
+                model.model.embed_tokens._parameters["weight"] = None
+            model.lm_head._parameters["weight"] = None
+            torch.cuda.empty_cache()
         vocab_size = 153600
         num_q_heads = model.config.num_attention_heads
         num_kv_heads = model.config.num_key_value_heads
@@ -551,7 +559,7 @@ if __name__ == "__main__":
             x = spec_tokens
         # Add Embed
         w = mpk.attach_input(
-            torch_tensor=model.model.embed_tokens.weight, name="embed_tokens"
+            torch_tensor=embed_weight, name="embed_tokens"
         )
         
         mpk.embed_layer(

@@ -23,7 +23,7 @@ Usage:
 from dataclasses import dataclass
 from functools import reduce
 from math import gcd
-from typing import Optional, Sequence, Tuple
+from typing import NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -116,6 +116,11 @@ def pages_per_request(block_size: int, window_size: int, max_seq_length: int,
     return worst
 
 
+class OfflineReplay(NamedTuple):
+    held: int       # most page ids held at once
+    steps: int      # scheduler passes that ran a batch
+
+
 @dataclass
 class KVCachePlan:
     """Planner output: a prescription only. The builder allocates tensors
@@ -190,6 +195,70 @@ class KVCachePlan:
             pages_per_request(g.block_size, g.window_size, max_seq_length,
                               max_num_batched_tokens)
             for g in self.groups)
+
+    def replay_offline(self, prompt_lengths: Sequence[int],
+                       request_lengths: Optional[Sequence[int]],
+                       max_num_batched_requests: int, max_seq_length: int,
+                       max_num_batched_tokens: int = 1,
+                       max_tokens_per_request: Optional[int] = None
+                       ) -> OfflineReplay:
+        """Replay the offline scheduler (prepare_next_batch) over requests
+        of known length. ``request_lengths[i]`` is where request i stops
+        (request_max_lengths); None means max_seq_length.
+
+        Exact when nothing else ends a request: no EOS, no speculative
+        decoding, no single-step profiling build."""
+        n = len(prompt_lengths)
+        stops = [min(length, max_seq_length)
+                 for length in request_lengths or [max_seq_length] * n]
+        room_cap = max_tokens_per_request or max_num_batched_tokens
+        step = [0] * n
+        tables = {}     # request -> per group [span, pages recycled]
+        batch = []      # (request, rows), in slot order
+        nxt = held = peak = steps = 0
+
+        def advance(r, rows):
+            nonlocal held, peak
+            for g, table in zip(self.groups, tables[r]):
+                span = (step[r] + rows + g.block_size - 1) // g.block_size
+                held += span - table[0]
+                peak = max(peak, held)
+                table[0] = span
+                if g.window_size > 0:   # first_live_page
+                    live_from = max(step[r] - g.window_size + 1, 0)
+                    dead = min(live_from // KV_WINDOW_TILE * KV_WINDOW_TILE
+                               // g.block_size, span)
+                    held -= max(dead - table[1], 0)
+                    table[1] = max(dead, table[1])
+
+        while True:
+            live = []
+            for r, rows in batch:
+                step[r] += rows
+                if step[r] + 1 >= stops[r]:
+                    held -= sum(span - dead for span, dead in tables.pop(r))
+                else:
+                    live.append(r)
+            batch, used = [], 0
+            for r in live:
+                room = min(room_cap, max_num_batched_tokens - used)
+                left = prompt_lengths[r] - step[r]
+                rows = min(left, room) if left > 0 else min(1, room)
+                advance(r, rows)
+                batch.append((r, rows))
+                used += rows
+            while (len(batch) < max_num_batched_requests
+                   and used < max_num_batched_tokens and nxt < n):
+                r, nxt = nxt, nxt + 1
+                rows = min(prompt_lengths[r], room_cap,
+                           max_num_batched_tokens - used)
+                tables[r] = [[0, 0] for _ in self.groups]
+                advance(r, rows)
+                batch.append((r, rows))
+                used += rows
+            if used == 0:
+                return OfflineReplay(peak, steps)
+            steps += 1
 
     def build_meta_tensors(self, *, max_seq_length: int,
                            max_num_pages: Optional[int] = None,

@@ -229,6 +229,36 @@ def test_a_small_budget_lands_under_the_floor():
     assert plan.pages_for_budget(8 * 1024**2) == 5    # below the floor
 
 
+def _one_stream_plan(block, tile=64, window=None):
+    return plan_kv_groups([
+        KVSpec("attention", per_entry_bytes=1024, layer_ids=(0, 1),
+               window_size=window, block_size_multiple_of=tile,
+               preferred_block_size=block)])
+
+
+def test_offline_replay_counts_pages_held_at_once():
+    plan = _one_stream_plan(64)
+    assert plan.pages_needed(2, 1000, 2) == 32
+    # Every request run to max_seq_length is the worst case.
+    assert plan.replay_offline([1, 1, 1], None, 2, 1000, 2).held == 32
+    # The 130-token request ends alone on 3 pages; the two 10-token ones
+    # came and went while it was on its first.
+    assert plan.replay_offline([1, 1, 1], [130, 10, 10], 2, 1000, 2).held == 3
+    assert plan.replay_offline([1, 1], [130, 130], 2, 1000, 2).held == 6
+    # One row per step: 9 steps for the 10-token request, then 128.
+    assert plan.replay_offline([1], [10], 1, 1000, 1).steps == 9
+    assert plan.replay_offline([1, 1], [10, 130], 1, 1000, 1).steps == 9 + 129
+
+
+def test_offline_replay_stays_under_the_worst_case_with_a_window():
+    for block, window, rows in ((64, 128, 1), (64, 128, 8), (128, 256, 8)):
+        plan = _one_stream_plan(block, window=window)
+        held = plan.replay_offline([8], None, 1, 2048, rows).held
+        assert 0 < held <= pages_per_request(block, window, 2048, rows)
+        # The window stops the growth: a longer run holds no more.
+        assert held == plan.replay_offline([8], None, 1, 8192, rows).held
+
+
 def test_group_size_picks_slots_per_group():
     # Slots per group: pad up when the layer counts are close, otherwise
     # split on a usable gcd. Padding strands (S-k)/S of every page the group

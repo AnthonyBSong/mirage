@@ -197,22 +197,16 @@ class KVCachePlan:
                               max_num_batched_tokens)
             for g in self.groups)
 
+    # Replay the offline scheduler (prepare_next_batch) over requests of known
+    # length; request_lengths[i] is where request i stops (None: max_seq_length).
+    # pool replays admission: a pool of `reserved` pages never makes a request
+    # wait. Exact without EOS, speculative decoding or single-step profiling.
     def replay_offline(self, prompt_lengths: Sequence[int],
                        request_lengths: Optional[Sequence[int]],
                        max_num_batched_requests: int, max_seq_length: int,
                        max_num_batched_tokens: int = 1,
                        max_tokens_per_request: Optional[int] = None,
                        pool: Optional[int] = None) -> OfflineReplay:
-        """Replay the offline scheduler (prepare_next_batch) over requests
-        of known length. ``request_lengths[i]`` is where request i stops
-        (request_max_lengths); None means max_seq_length.
-
-        ``pool`` replays admission (kv_admission): a request starts only
-        once that many pages can hold it to its end. A pool of ``reserved``
-        pages never makes a request wait.
-
-        Exact when nothing else ends a request: no EOS, no speculative
-        decoding, no single-step profiling build."""
         n = len(prompt_lengths)
         stops = [min(length, max_seq_length)
                  for length in request_lengths or [max_seq_length] * n]
@@ -523,20 +517,17 @@ def resolve_pool_size(plan: "KVCachePlan", *, kv_budget=None,
     return pages
 
 
+# Pick the block size whose pool is smallest, for a kernel built with
+# kv_admission; make_plan(block_size) builds the model's plan. The pool is the
+# replay's `reserved` when prompt_lengths are known (at least one sequence),
+# else every slot at max_seq_length. Tries powers of two from 64 until one page
+# holds max_seq_length; a tie goes to the larger block. Returns (plan, pages).
 def plan_smallest_pool(make_plan, max_seq_length: int,
                        max_num_batched_requests: int,
                        max_num_batched_tokens: int = 1,
                        prompt_lengths: Optional[Sequence[int]] = None,
                        request_lengths: Optional[Sequence[int]] = None,
                        verbose: bool = True):
-    """Pick the block size whose pool is smallest, for a kernel built with
-    kv_admission. ``make_plan(block_size)`` builds the model's plan.
-
-    The pool is what admission reserves at once: the replay's ``reserved``
-    when ``prompt_lengths`` are known (never under one whole sequence),
-    else every slot at max_seq_length. Tries each power of two from 64
-    until one page holds max_seq_length; a tie goes to the larger block.
-    Returns ``(plan, pages)``."""
     best = None
     for block in (64 << k for k in range(16)):
         try:

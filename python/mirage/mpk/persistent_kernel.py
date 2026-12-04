@@ -844,10 +844,10 @@ class PersistentKernel:
                                   if i.guid in self._tensor_names]
         return t
 
+    # Free the weights the kernel only reads through a shuffled copy. Call once
+    # the kernel is initialised: it cannot be initialised again and `model` can
+    # no longer run on its own. Returns the bytes freed.
     def release_shuffled_inputs(self, model: torch.nn.Module = None) -> int:
-        """Free the weights the kernel only reads through a shuffled copy.
-        Call once the kernel is initialised; it cannot be initialised again
-        and ``model`` can no longer run on its own. Returns the bytes freed."""
         import gc
 
         dead = {id(t): t for t in (self._model_tensors.pop(name, None)

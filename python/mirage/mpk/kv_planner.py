@@ -118,6 +118,7 @@ def pages_per_request(block_size: int, window_size: int, max_seq_length: int,
 
 class OfflineReplay(NamedTuple):
     held: int       # most page ids held at once
+    reserved: int   # most page ids promised to admitted requests at once
     steps: int      # scheduler passes that ran a batch
 
 
@@ -200,11 +201,15 @@ class KVCachePlan:
                        request_lengths: Optional[Sequence[int]],
                        max_num_batched_requests: int, max_seq_length: int,
                        max_num_batched_tokens: int = 1,
-                       max_tokens_per_request: Optional[int] = None
-                       ) -> OfflineReplay:
+                       max_tokens_per_request: Optional[int] = None,
+                       pool: Optional[int] = None) -> OfflineReplay:
         """Replay the offline scheduler (prepare_next_batch) over requests
         of known length. ``request_lengths[i]`` is where request i stops
         (request_max_lengths); None means max_seq_length.
+
+        ``pool`` replays admission (kv_admission): a request starts only
+        once that many pages can hold it to its end. A pool of ``reserved``
+        pages never makes a request wait.
 
         Exact when nothing else ends a request: no EOS, no speculative
         decoding, no single-step profiling build."""
@@ -215,7 +220,11 @@ class KVCachePlan:
         step = [0] * n
         tables = {}     # request -> per group [span, pages recycled]
         batch = []      # (request, rows), in slot order
-        nxt = held = peak = steps = 0
+        nxt = held = peak = steps = reserved = peak_reserved = 0
+
+        def to_finish(r):   # kv_pages_to_finish
+            length = max(stops[r], prompt_lengths[r])
+            return sum(-(-length // g.block_size) for g in self.groups)
 
         def advance(r, rows):
             nonlocal held, peak
@@ -237,6 +246,7 @@ class KVCachePlan:
                 step[r] += rows
                 if step[r] + 1 >= stops[r]:
                     held -= sum(span - dead for span, dead in tables.pop(r))
+                    reserved -= to_finish(r)
                 else:
                     live.append(r)
             batch, used = [], 0
@@ -249,7 +259,11 @@ class KVCachePlan:
                 used += rows
             while (len(batch) < max_num_batched_requests
                    and used < max_num_batched_tokens and nxt < n):
+                if pool is not None and reserved + to_finish(nxt) > pool:
+                    break
                 r, nxt = nxt, nxt + 1
+                reserved += to_finish(r)
+                peak_reserved = max(peak_reserved, reserved)
                 rows = min(prompt_lengths[r], room_cap,
                            max_num_batched_tokens - used)
                 tables[r] = [[0, 0] for _ in self.groups]
@@ -257,7 +271,11 @@ class KVCachePlan:
                 batch.append((r, rows))
                 used += rows
             if used == 0:
-                return OfflineReplay(peak, steps)
+                if nxt < n:
+                    raise ValueError(
+                        f"request {nxt} needs {to_finish(nxt)} pages, over "
+                        f"the pool's {pool}")
+                return OfflineReplay(peak, peak_reserved, steps)
             steps += 1
 
     def build_meta_tensors(self, *, max_seq_length: int,
@@ -458,12 +476,16 @@ def resolve_pool_size(plan: "KVCachePlan", *, kv_budget=None,
                       max_seq_length: int,
                       max_num_batched_requests: int = 1,
                       max_num_batched_tokens: int = 1,
-                      device: int = 0, verbose: bool = True) -> int:
+                      device: int = 0, verbose: bool = True,
+                      kv_admission: bool = False) -> int:
     """The page count to build the pool with, from a byte budget or an
     explicit count.
 
     Exactly one of ``kv_budget`` / ``max_num_pages`` may be given. A byte
     budget is the better knob and max_num_pages should be deprecated in the future.
+
+    With ``kv_admission`` requests wait for pages, so the pool only has to
+    hold one whole sequence.
     """
     if (kv_budget is None) == (max_num_pages is None):
         raise ValueError("give exactly one of kv_budget / max_num_pages")
@@ -474,12 +496,14 @@ def resolve_pool_size(plan: "KVCachePlan", *, kv_budget=None,
         pages = plan.pages_for_budget(resolve_kv_budget(kv_budget))
         source = f"budget {kv_budget}"
 
-    floor = plan.pages_needed(max_num_batched_requests, max_seq_length,
-                              max_num_batched_tokens)
+    slots = 1 if kv_admission else max_num_batched_requests
+    floor = plan.pages_needed(slots, max_seq_length, max_num_batched_tokens)
+    if kv_admission:    # admission reserves the whole sequence, window or not
+        floor = sum(-(-max_seq_length // g.block_size) for g in plan.groups)
     if pages < floor:
         raise ValueError(
             f"KV pool too small: {source} gives {pages} page(s), but "
-            f"{max_num_batched_requests} request(s) at {max_seq_length} tokens "
+            f"{slots} request(s) at {max_seq_length} tokens "
             f"need {floor} ({format_bytes(plan.budget_bytes(floor))})")
 
     plan.max_num_pages = pages          # both sizing sites read it from here

@@ -259,6 +259,22 @@ def test_offline_replay_stays_under_the_worst_case_with_a_window():
         assert held == plan.replay_offline([8], None, 1, 8192, rows).held
 
 
+def test_offline_replay_admission_waits_instead_of_overflowing():
+    plan = _one_stream_plan(64)
+    args = ([1, 1, 1], [130, 130, 10], 2, 1000, 2)
+    free = plan.replay_offline(*args)
+    # Both 130-token requests run together, 3 pages each.
+    assert (free.held, free.reserved, free.steps) == (6, 6, 138)
+    # A pool of `reserved` pages never makes a request wait.
+    assert plan.replay_offline(*args, pool=free.reserved) == free
+    # Three pages hold one long request at a time: no overflow, more steps.
+    tight = plan.replay_offline(*args, pool=3)
+    assert (tight.held, tight.steps) == (3, 129 + 129 + 9)
+    # A pool below one request could never start it.
+    with _raises(ValueError):
+        plan.replay_offline(*args, pool=2)
+
+
 def test_group_size_picks_slots_per_group():
     # Slots per group: pad up when the layer counts are close, otherwise
     # split on a usable gcd. Padding strands (S-k)/S of every page the group

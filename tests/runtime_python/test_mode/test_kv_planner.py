@@ -12,6 +12,7 @@ from mirage.mpk.kv_planner import (
     KVUnificationError,
     pages_per_request,
     plan_kv_groups,
+    plan_smallest_pool,
 )
 
 
@@ -273,6 +274,29 @@ def test_offline_replay_admission_waits_instead_of_overflowing():
     # A pool below one request could never start it.
     with _raises(ValueError):
         plan.replay_offline(*args, pool=2)
+
+
+def test_smallest_pool_picks_the_block_size():
+    def make_plan(block):
+        return _one_stream_plan(block, tile=128)     # 64 is refused
+
+    def choice(*args, **kwargs):
+        plan, pages = plan_smallest_pool(make_plan, *args, verbose=False,
+                                         **kwargs)
+        return plan.groups[0].block_size, pages
+
+    # 2 x 128 and 1 x 256 are the same bytes; the tie goes to fewer pages.
+    assert choice(167, 1) == (256, 1)
+    # 5 x 128 beats 3 x 256, 2 x 512 and 1 x 1024.
+    assert choice(600, 1) == (128, 5)
+    assert choice(600, 4) == (128, 20)
+    # Four 300-token requests reserve 3 small pages each, where one
+    # 1024-token page per slot would take 4 x 1024 tokens.
+    assert choice(1024, 4, 8, prompt_lengths=[8] * 4,
+                  request_lengths=[300] * 4) == (128, 12)
+    # Never under one whole sequence, which the kernel's check requires.
+    assert choice(1024, 2, 8, prompt_lengths=[8] * 4,
+                  request_lengths=[300, 40, 40, 40]) == (512, 2)
 
 
 def test_group_size_picks_slots_per_group():

@@ -523,6 +523,46 @@ def resolve_pool_size(plan: "KVCachePlan", *, kv_budget=None,
     return pages
 
 
+def plan_smallest_pool(make_plan, max_seq_length: int,
+                       max_num_batched_requests: int,
+                       max_num_batched_tokens: int = 1,
+                       prompt_lengths: Optional[Sequence[int]] = None,
+                       request_lengths: Optional[Sequence[int]] = None,
+                       verbose: bool = True):
+    """Pick the block size whose pool is smallest, for a kernel built with
+    kv_admission. ``make_plan(block_size)`` builds the model's plan.
+
+    The pool is what admission reserves at once: the replay's ``reserved``
+    when ``prompt_lengths`` are known (never under one whole sequence),
+    else every slot at max_seq_length. Tries each power of two from 64
+    until one page holds max_seq_length; a tie goes to the larger block.
+    Returns ``(plan, pages)``."""
+    best = None
+    for block in (64 << k for k in range(16)):
+        try:
+            plan = make_plan(block)
+        except KVUnificationError:      # not a multiple of the KV tile
+            plan = None
+        if plan is not None:
+            pages = sum(-(-max_seq_length // g.block_size) for g in plan.groups)
+            if prompt_lengths is not None:
+                pages = max(pages, plan.replay_offline(
+                    prompt_lengths, request_lengths, max_num_batched_requests,
+                    max_seq_length, max_num_batched_tokens).reserved)
+            else:
+                pages *= max_num_batched_requests
+            size = plan.budget_bytes(pages)
+            if verbose:
+                print(f"KV block {block}: {pages} pages = {format_bytes(size)}")
+            if best is None or size <= best[0]:
+                best = (size, plan, pages)
+        if best is not None and block >= max_seq_length:
+            break
+    if best is None:
+        raise KVUnificationError("no power-of-two block size gives a plan")
+    return best[1], best[2]
+
+
 def plan_kv_groups(
     specs,
     target_page_bytes: Optional[int] = None,

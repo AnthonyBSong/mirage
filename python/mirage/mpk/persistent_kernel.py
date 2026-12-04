@@ -537,6 +537,7 @@ class PersistentKernel:
         self.use_cutlass_kernel = use_cutlass_kernel
         # Dictionary to track attached model tensors for kernel reuse
         self._model_tensors = {}
+        self._shuffled_inputs = []  # names; the kernel reads their shuffled copy
         self._tensor_names = {}   # DTensor guid -> name (frontend bookkeeping)
         self._spec_decode_handlers = {
             "promptlookup": self.prompt_lookup_spec_handler,
@@ -839,7 +840,32 @@ class PersistentKernel:
         # Currently only support shuffling the 0-th dimension
         assert shuffled_dim == 0
         t = self.kn_graph.shuffle_tensors(inputs, shuffled_dim, num_groups, name)
+        self._shuffled_inputs += [self._tensor_names[i.guid] for i in inputs
+                                  if i.guid in self._tensor_names]
         return t
+
+    def release_shuffled_inputs(self, model: torch.nn.Module = None) -> int:
+        """Free the weights the kernel only reads through a shuffled copy.
+        Call once the kernel is initialised; it cannot be initialised again
+        and ``model`` can no longer run on its own. Returns the bytes freed."""
+        import gc
+
+        dead = {id(t): t for t in (self._model_tensors.pop(name, None)
+                                   for name in self._shuffled_inputs)
+                if t is not None}
+        assert not any(id(t) in dead for t in self._model_tensors.values()), (
+            "a shuffled weight is also attached under another name")
+        self._torch_tensor_refs = [t for t in self._torch_tensor_refs
+                                   if id(t) not in dead]
+        for module in (model.modules() if model is not None else ()):
+            for key in [k for k, p in module._parameters.items()
+                        if id(p) in dead]:
+                module._parameters[key] = None
+        freed = sum(t.numel() * t.element_size() for t in dead.values())
+        dead.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        return freed
 
     # ---- Virtual tensor (view) APIs ----------------------------------------
     # These operators return DTensors that share memory with `input`. The
